@@ -1058,6 +1058,7 @@ setTimeout(checkPreMatchTgAlertsTick, 6e3).unref?.();
 setInterval(checkPreMatchTgAlertsTick, PREMATCH_ALERT_CHECK_INTERVAL_MS).unref?.();
 
 var shutdown = async () => {
+  __srvCtx.stopTelegramBotPolling?.();
   __srvCtx.saveNow(true);
   await Promise.race([__srvCtx.pgFlush(() => db), new Promise((r) => setTimeout(r, 8e3))]);
   process.exit(0);
@@ -1812,6 +1813,7 @@ async function startServer() {
     } else {
       console.log(`\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0445 \u043A\u043B\u044E\u0447\u0435\u0439 \u043D\u0435\u0439\u0440\u043E\u0441\u0435\u0442\u0438: ${activeProvs.length} (\u043C\u043E\u0434\u0435\u043B\u044C Gemini: ${activeProvs.find((x) => x.n === "gemini")?.model || "—"})`);
     }
+    __srvCtx.startTelegramBotPolling?.();
   });
   httpServer.requestTimeout = 0;
   httpServer.headersTimeout = 65000;
@@ -1881,6 +1883,8 @@ function parseTransfermarktPastedText(...args: any[]) { return serverCtx.parseTr
 function pickBestTeam11(...args: any[]) { return serverCtx.pickBestTeam11(...args); }
 
 function pickMatchingForeignClub(...args: any[]) { return serverCtx.pickMatchingForeignClub(...args); }
+
+function processIncomingTelegramUpdates(...args: any[]) { return serverCtx.processIncomingTelegramUpdates(...args); }
 
 function tgNotifyTransferOffer(...args: any[]) { return serverCtx.tgNotifyTransferOffer(...args); }
 
@@ -1987,6 +1991,7 @@ export {
   parseTransfermarktPastedText,
   pickBestTeam11,
   pickMatchingForeignClub,
+  processIncomingTelegramUpdates,
   putMatch,
   realAt,
   reconcileLightGoals,

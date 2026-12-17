@@ -12,6 +12,7 @@ import { registerMatchEngineModule } from "../server_match_engine.ts";
 import { registerTmUtilsModule } from "../server_tm_utils.ts";
 import { registerClubOpsModule } from "../server_club_ops.ts";
 import { registerAdminCoreModule } from "../server_admin_core.ts";
+import { registerTelegramAiModule } from "../server_telegram_ai.ts";
 import { checkBankSpendingLimit, ensureClubBankStore } from "../server_club_bank.ts";
 import {
   registerCampsAndTournamentsRoutes,
@@ -811,5 +812,125 @@ describe("Regression fixes for audit exploits & coaching impact", () => {
     } finally {
       server.close();
     }
+  });
+
+  it("4. Responds to private /start with Virt RPL welcome message, records user, and deduplicates updates", async () => {
+    const db: any = {
+      settings: {},
+      teams: [],
+      players: [],
+      telegramUsers: {},
+    };
+    const app = express();
+    app.use(express.json());
+    const srv: any = {
+      app,
+      db,
+      HARDCODED: {},
+      DEFAULT_GEMINI_PRIMARY_MODEL: "gemini-4-hydrogen",
+      syncSecretsFromDisk: () => {},
+      save: () => {},
+      esc: (s: any) => String(s ?? ""),
+      splitTgText: (t: string) => [t],
+      sleep: async () => {},
+      admin: (_req: any, _res: any, next: any) => next(),
+      fail: (res: any, msg: string, code = 400) => res.status(code).json({ ok: 0, error: msg }),
+    };
+    registerTelegramAiModule(app, srv);
+
+    const replies: Array<{ chatId: string; text: string }> = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sendReply = async (chatId: string, text: string) => {
+      replies.push({ chatId, text });
+      return { ok: true };
+    };
+
+    const res1 = await srv.processIncomingTelegramUpdates(
+      "test-token",
+      [
+        {
+          update_id: 900001,
+          message: {
+            message_id: 1,
+            date: nowSec,
+            chat: { id: 123456789, type: "private" },
+            from: { id: 123456789, is_bot: false, first_name: "Максим", username: "test_dir" },
+            text: "/start",
+          },
+        },
+        {
+          update_id: 900002,
+          message: {
+            message_id: 2,
+            date: nowSec,
+            chat: { id: -100999888, type: "supergroup" },
+            from: { id: 555666777, is_bot: false, first_name: "GroupUser" },
+            text: "/start",
+          },
+        },
+        {
+          update_id: 900003,
+          message: {
+            message_id: 3,
+            date: nowSec,
+            chat: { id: 222333444, type: "private" },
+            from: { id: 222333444, is_bot: false, first_name: "Алексей" },
+            text: "Привет!",
+          },
+        },
+        {
+          update_id: 900004,
+          message: {
+            message_id: 4,
+            date: nowSec - 3600,
+            chat: { id: 333444555, type: "private" },
+            from: { id: 333444555, is_bot: false, first_name: "Старый" },
+            text: "/start",
+          },
+        },
+      ],
+      { skipStaleBeforeSec: nowSec - 600, sendReply }
+    );
+
+    assert.equal(res1.startRepliesSent, 1);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].chatId, "123456789");
+    assert.match(replies[0].text, /Добро пожаловать в приложение — Вирт РПЛ/);
+    assert.match(replies[0].text, /https:\/\/t\.me\/vrplkw/);
+    assert.match(replies[0].text, /@Maks_A77/);
+    assert.ok(db.telegramUsers.tg_123456789);
+    assert.ok(db.telegramUsers.tg_222333444);
+    assert.equal(db.settings.tgBotUpdateOffset, 900005);
+
+    // Duplicate update_id 900001 must not trigger another reply, while /start@Bot with payload succeeds
+    const res2 = await srv.processIncomingTelegramUpdates(
+      "test-token",
+      [
+        {
+          update_id: 900001,
+          message: {
+            message_id: 1,
+            date: nowSec,
+            chat: { id: 123456789, type: "private" },
+            from: { id: 123456789, is_bot: false, first_name: "Максим" },
+            text: "/start",
+          },
+        },
+        {
+          update_id: 900005,
+          message: {
+            message_id: 5,
+            date: nowSec,
+            chat: { id: 444555666, type: "private" },
+            from: { id: 444555666, is_bot: false, first_name: "Денис" },
+            text: "/start@RPLVIRT_bot ref123",
+          },
+        },
+      ],
+      { sendReply }
+    );
+    assert.equal(res2.startRepliesSent, 1);
+    assert.equal(replies.length, 2);
+    assert.equal(replies[1].chatId, "444555666");
   });
 });

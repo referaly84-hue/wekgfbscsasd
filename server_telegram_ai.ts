@@ -22,10 +22,13 @@ export function registerTelegramAiModule(app: Express, __srvCtx: any) {
     normalizeTgChat: { enumerable: true, configurable: true, get: () => normalizeTgChat },
     normalizeWorkerUrl: { enumerable: true, configurable: true, get: () => normalizeWorkerUrl },
     parseGeminiErrorDetails: { enumerable: true, configurable: true, get: () => parseGeminiErrorDetails },
+    processIncomingTelegramUpdates: { enumerable: true, configurable: true, get: () => processIncomingTelegramUpdates },
     resolveClubTgChatIds: { enumerable: true, configurable: true, get: () => resolveClubTgChatIds },
     resolveGeminiModel: { enumerable: true, configurable: true, get: () => resolveGeminiModel },
     sendTelegramDirectMessage: { enumerable: true, configurable: true, get: () => sendTelegramDirectMessage },
     staffPortrait: { enumerable: true, configurable: true, get: () => staffPortrait },
+    startTelegramBotPolling: { enumerable: true, configurable: true, get: () => startTelegramBotPolling },
+    stopTelegramBotPolling: { enumerable: true, configurable: true, get: () => stopTelegramBotPolling },
     tg: { enumerable: true, configurable: true, get: () => tg },
     tgChat: { enumerable: true, configurable: true, get: () => tgChat },
     tgClubPump: { enumerable: true, configurable: true, get: () => tgClubPump },
@@ -1869,13 +1872,249 @@ __srvCtx.app.post("/api/admin/telegram/link-club", __srvCtx.admin, (req, res) =>
   __srvCtx.save();
   res.json({ ok: 1, recipients: buildTelegramRecipientsList() });
 });
+const BOT_START_WELCOME_TEXT =
+  "Добро пожаловать в приложение — Вирт РПЛ.\n\n" +
+  "Хотите ощутить себя в роли спортивного директора любимого клуба? Тогда вам к нам.\n" +
+  "Присоединяйтесь к нам в чат: https://t.me/vrplkw\n\n" +
+  "Чтобы выбрать команду: напишите админу — @Maks_A77 или в чат.";
+
+const handledBotUpdateIds = new Set<number>();
+let botPollTimer: any = null;
+let botPollAbortCtrl: AbortController | null = null;
+let botPollActive = false;
+let botPollStopped = false;
+let botSyncInProgress = false;
+let botLast409WarnAt = 0;
+
+function resolvePersonalBotToken(): string {
+  return String(__srvCtx.channelsCtrl?.resolveChannelCredentials?.("personal_bot")?.token || tgToken() || "").trim();
+}
+
+async function processIncomingTelegramUpdates(
+  token: string,
+  updates: any[],
+  opts?: {
+    skipStaleBeforeSec?: number;
+    sendReply?: (chatId: string, text: string) => Promise<any>;
+  }
+) {
+  if (!Array.isArray(updates) || !updates.length) {
+    return { updatesChecked: 0, usersFound: 0, added: 0, updated: 0, startRepliesSent: 0 };
+  }
+  __srvCtx.db.telegramUsers ||= {};
+  __srvCtx.db.settings ||= {};
+  let added = 0;
+  let updated = 0;
+  let startRepliesSent = 0;
+  let maxUpdateId = Number(__srvCtx.db.settings.tgBotUpdateOffset || 0) - 1;
+  const seenIds = new Set<string>();
+  let dbChanged = false;
+
+  for (const upd of updates) {
+    const updId = Number(upd?.update_id);
+    if (Number.isFinite(updId) && updId >= 0) {
+      if (updId > maxUpdateId) maxUpdateId = updId;
+      if (handledBotUpdateIds.has(updId)) continue;
+      handledBotUpdateIds.add(updId);
+      if (handledBotUpdateIds.size > 1000) {
+        const firstVal = handledBotUpdateIds.values().next().value;
+        if (firstVal !== undefined) handledBotUpdateIds.delete(firstVal);
+      }
+    }
+
+    const msg = upd?.message || upd?.edited_message || upd?.callback_query?.message || upd?.my_chat_member;
+    const from = upd?.callback_query?.from || msg?.from || upd?.my_chat_member?.from;
+    const chat = msg?.chat || upd?.my_chat_member?.chat;
+    if (from && !from.is_bot && (!chat || chat.type === "private")) {
+      const idStr = String(from.id || "");
+      if (/^\d{4,20}$/.test(idStr)) {
+        seenIds.add(idStr);
+        const tgKey = `tg_${idStr}`;
+        const fullName = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || `User ${idStr}`;
+        const prevUser = __srvCtx.db.telegramUsers[tgKey];
+        const nextUser = {
+          ...(prevUser || {}),
+          tgId: idStr,
+          displayName: fullName,
+          username: from.username || prevUser?.username || "",
+          blockedBot: false,
+          source: prevUser?.source || "bot_updates",
+          updatedAt: new Date().toISOString()
+        };
+        const changed =
+          !prevUser ||
+          prevUser.displayName !== nextUser.displayName ||
+          prevUser.username !== nextUser.username ||
+          prevUser.blockedBot !== false;
+        __srvCtx.db.telegramUsers[tgKey] = nextUser;
+        if (!prevUser) {
+          added++;
+          dbChanged = true;
+        } else if (changed) {
+          updated++;
+          dbChanged = true;
+        }
+      }
+    }
+
+    const rawMsg = upd?.message;
+    const msgText = String(rawMsg?.text || "").trim();
+    const msgChatId = String(rawMsg?.chat?.id || "").trim();
+    const isPrivate = rawMsg?.chat?.type === "private";
+    const isStartCmd = /^\/start(?:@[A-Za-z0-9_]+)?(?:\s|$)/i.test(msgText);
+    if (isPrivate && isStartCmd && /^-?\d{4,20}$/.test(msgChatId) && !rawMsg?.from?.is_bot) {
+      const msgDateSec = Number(rawMsg?.date || 0);
+      const isStale = Boolean(
+        opts?.skipStaleBeforeSec &&
+        Number.isFinite(msgDateSec) &&
+        msgDateSec > 0 &&
+        msgDateSec < opts.skipStaleBeforeSec
+      );
+      if (!isStale) {
+        try {
+          const replyRes = opts?.sendReply
+            ? await opts.sendReply(msgChatId, BOT_START_WELCOME_TEXT)
+            : (token ? await sendTelegramDirectMessage(token, msgChatId, BOT_START_WELCOME_TEXT, "plain") : { ok: false });
+          if (replyRes?.ok) {
+            startRepliesSent++;
+          }
+        } catch (err: any) {
+          console.warn("[Telegram /start reply]:", err?.message || err);
+        }
+      }
+    }
+  }
+
+  const nextOffset = maxUpdateId + 1;
+  if (Number.isFinite(nextOffset) && nextOffset > Number(__srvCtx.db.settings.tgBotUpdateOffset || 0)) {
+    __srvCtx.db.settings.tgBotUpdateOffset = nextOffset;
+    dbChanged = true;
+  }
+  if (dbChanged) __srvCtx.save();
+
+  return {
+    updatesChecked: updates.length,
+    usersFound: seenIds.size,
+    added,
+    updated,
+    startRepliesSent
+  };
+}
+
+async function pollTelegramBotOnce() {
+  if (botPollStopped || botSyncInProgress || process.env.NODE_ENV === "test") return { delayMs: 5000 };
+  const token = resolvePersonalBotToken();
+  if (!token) return { delayMs: 15000 };
+
+  const savedOffset = Number(__srvCtx.db?.settings?.tgBotUpdateOffset || 0);
+  const hasOffset = Number.isFinite(savedOffset) && savedOffset > 0;
+  const ctrl = new AbortController();
+  botPollAbortCtrl = ctrl;
+  const timeoutTimer = setTimeout(() => ctrl.abort(), 30000);
+  timeoutTimer.unref?.();
+
+  try {
+    const allowed = encodeURIComponent(JSON.stringify(["message", "my_chat_member", "callback_query"]));
+    const offsetPart = hasOffset ? `&offset=${savedOffset}` : "";
+    const url = `https://api.telegram.org/bot${token}/getUpdates?limit=50&timeout=20&allowed_updates=${allowed}${offsetPart}`;
+    const resp = await fetch(url, { signal: ctrl.signal });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.ok) {
+      const desc = String(data?.description || `HTTP ${resp.status}`);
+      if (resp.status === 409 || /webhook|terminated by other getUpdates/i.test(desc)) {
+        const now = Date.now();
+        if (now - botLast409WarnAt > 300000) {
+          botLast409WarnAt = now;
+          console.warn(`[Telegram Bot Polling] 409 Conflict (${desc}) — пауза 60с.`);
+        }
+        return { delayMs: 60000 };
+      }
+      if (resp.status === 401 || resp.status === 404) {
+        return { delayMs: 60000 };
+      }
+      return { delayMs: 5000 };
+    }
+    const updates = Array.isArray(data.result) ? data.result : [];
+    if (updates.length) {
+      const skipStaleBeforeSec = hasOffset ? undefined : Math.floor(Date.now() / 1000) - 600;
+      await processIncomingTelegramUpdates(token, updates, { skipStaleBeforeSec });
+    }
+    return { delayMs: 300 };
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      return { delayMs: botSyncInProgress ? 1500 : 1000 };
+    }
+    return { delayMs: 5000 };
+  } finally {
+    clearTimeout(timeoutTimer);
+    if (botPollAbortCtrl === ctrl) botPollAbortCtrl = null;
+  }
+}
+
+function scheduleNextBotPoll(delayMs: number) {
+  if (botPollStopped || process.env.NODE_ENV === "test") return;
+  if (botPollTimer) clearTimeout(botPollTimer);
+  botPollTimer = setTimeout(async () => {
+    botPollTimer = null;
+    if (botPollStopped) return;
+    const res = await pollTelegramBotOnce();
+    scheduleNextBotPoll(res?.delayMs ?? 2000);
+  }, delayMs);
+  botPollTimer.unref?.();
+}
+
+function startTelegramBotPolling() {
+  if (process.env.NODE_ENV === "test" || botPollActive) return;
+  botPollStopped = false;
+  botPollActive = true;
+  scheduleNextBotPoll(3000);
+}
+
+function stopTelegramBotPolling() {
+  botPollStopped = true;
+  botPollActive = false;
+  if (botPollTimer) {
+    clearTimeout(botPollTimer);
+    botPollTimer = null;
+  }
+  try {
+    botPollAbortCtrl?.abort();
+  } catch {
+  }
+  botPollAbortCtrl = null;
+}
+
+__srvCtx.app.post("/api/telegram/bot-webhook", async (req, res) => {
+  const expectedSecret = String(process.env.TG_WEBHOOK_SECRET || "").trim();
+  if (expectedSecret) {
+    const gotSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "").trim();
+    if (gotSecret !== expectedSecret) {
+      return res.status(403).json({ ok: false, error: "Forbidden" });
+    }
+  }
+  const upd = req.body;
+  if (!upd || typeof upd !== "object" || upd.update_id === undefined) {
+    return res.status(400).json({ ok: false, error: "Invalid update payload" });
+  }
+  const token = resolvePersonalBotToken();
+  await processIncomingTelegramUpdates(token, [upd]);
+  return res.json({ ok: true });
+});
+
 __srvCtx.app.post("/api/admin/telegram/sync-bot-users", __srvCtx.admin, async (_req, res) => {
-  const token = tgToken();
+  const token = resolvePersonalBotToken();
   if (!token) {
     return __srvCtx.fail(res, "Токен Telegram-бота не настроен.");
   }
+  botSyncInProgress = true;
   try {
-    const url = `https://api.telegram.org/bot${token}/getUpdates?limit=100&timeout=0`;
+    if (botPollAbortCtrl) {
+      try { botPollAbortCtrl.abort(); } catch {}
+      await __srvCtx.sleep(150);
+    }
+    const savedOffset = Number(__srvCtx.db?.settings?.tgBotUpdateOffset || 0);
+    const offsetPart = Number.isFinite(savedOffset) && savedOffset > 0 ? `&offset=${savedOffset}` : "";
+    const url = `https://api.telegram.org/bot${token}/getUpdates?limit=100&timeout=0${offsetPart}`;
     const resp = await fetch(url, { signal: AbortSignal.timeout(12e3) });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.ok) {
@@ -1886,45 +2125,20 @@ __srvCtx.app.post("/api/admin/telegram/sync-bot-users", __srvCtx.admin, async (_
       return __srvCtx.fail(res, `Ошибка Telegram API: ${desc}`);
     }
     const updates = Array.isArray(data.result) ? data.result : [];
-    __srvCtx.db.telegramUsers ||= {};
-    let added = 0;
-    let updated = 0;
-    const seenIds = new Set<string>();
-    for (const upd of updates) {
-      const msg = upd?.message || upd?.edited_message || upd?.callback_query?.message || upd?.my_chat_member;
-      const from = upd?.callback_query?.from || msg?.from || upd?.my_chat_member?.from;
-      const chat = msg?.chat || upd?.my_chat_member?.chat;
-      if (!from || from.is_bot) continue;
-      if (chat && chat.type !== "private") continue;
-      const idStr = String(from.id || "");
-      if (!/^\d{4,20}$/.test(idStr)) continue;
-      seenIds.add(idStr);
-      const tgKey = `tg_${idStr}`;
-      const fullName = [from.first_name, from.last_name].filter(Boolean).join(" ").trim() || from.username || `User ${idStr}`;
-      const existed = Boolean(__srvCtx.db.telegramUsers[tgKey]);
-      __srvCtx.db.telegramUsers[tgKey] = {
-        ...(__srvCtx.db.telegramUsers[tgKey] || {}),
-        tgId: idStr,
-        displayName: fullName,
-        username: from.username || __srvCtx.db.telegramUsers[tgKey]?.username || "",
-        blockedBot: false,
-        source: __srvCtx.db.telegramUsers[tgKey]?.source || "bot_updates",
-        updatedAt: new Date().toISOString()
-      };
-      if (existed) updated++;
-      else added++;
-    }
-    if (added || updated) __srvCtx.save();
+    const skipStaleBeforeSec = savedOffset > 0 ? undefined : Math.floor(Date.now() / 1000) - 600;
+    const summary = await processIncomingTelegramUpdates(token, updates, { skipStaleBeforeSec });
     res.json({
       ok: 1,
-      updatesChecked: updates.length,
-      usersFound: seenIds.size,
-      added,
-      updated,
+      updatesChecked: summary.updatesChecked,
+      usersFound: summary.usersFound,
+      added: summary.added,
+      updated: summary.updated,
       recipients: buildTelegramRecipientsList()
     });
   } catch (err: any) {
     return __srvCtx.fail(res, `Сетевая ошибка при обращении к Telegram: ${err?.message || "неизвестно"}`);
+  } finally {
+    botSyncInProgress = false;
   }
 });
 function applyPortrait(p, c) {
